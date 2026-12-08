@@ -71,6 +71,59 @@ func IsMarkdownFile(filename string) bool {
 	return false
 }
 
+// AutoStyle selects automatic dark/light Glamour style detection.
+const AutoStyle = "auto"
+
+// ResolveStyle deterministically resolves a style name or JSON stylesheet path
+// into an effective Glamour style identifier (with `~` / env vars expanded) and
+// whether the resolved theme has a dark background.
+func ResolveStyle(style string, terminalIsDark bool) (effectiveStyle string, styleIsDark bool) {
+	if style == AutoStyle {
+		if terminalIsDark {
+			return styles.DarkStyle, true
+		}
+		return styles.LightStyle, false
+	}
+
+	switch style {
+	case styles.LightStyle:
+		return style, false
+	case styles.DarkStyle, styles.DraculaStyle, styles.TokyoNightStyle,
+		styles.PinkStyle, styles.NoTTYStyle, styles.AsciiStyle:
+		return style, true
+	}
+
+	expanded := ExpandPath(style)
+	cfg, err := styleConfigFromFile(expanded)
+	if err != nil {
+		return expanded, true
+	}
+	if cfg.Document.Color != nil {
+		if lum, ok := colorLuminance(*cfg.Document.Color); ok {
+			return expanded, lum >= 0.5
+		}
+	}
+	if cfg.Document.BackgroundColor != nil {
+		if lum, ok := colorLuminance(*cfg.Document.BackgroundColor); ok {
+			return expanded, lum < 0.5
+		}
+	}
+	return expanded, true
+}
+
+func colorLuminance(raw string) (float64, bool) {
+	c := lipgloss.Color(raw)
+	if _, isNoColor := c.(lipgloss.NoColor); isNoColor {
+		return 0, false
+	}
+	r, g, b, _ := c.RGBA()
+	const maxChan = 65535.0
+	lum := 0.2126*float64(r)/maxChan +
+		0.7152*float64(g)/maxChan +
+		0.0722*float64(b)/maxChan
+	return lum, true
+}
+
 // GlamourStyle returns a glamour.TermRendererOption based on the given style.
 func GlamourStyle(style string, isCode bool) glamour.TermRendererOption {
 	return func(tr *glamour.TermRenderer) error {
@@ -90,7 +143,7 @@ func GlamourStyle(style string, isCode bool) glamour.TermRendererOption {
 
 func styleConfigFor(style string, isCode bool) (ansi.StyleConfig, error) {
 	if !isCode {
-		if style == "auto" {
+		if style == AutoStyle {
 			style = styles.DarkStyle
 		}
 		if cfg, ok := styles.DefaultStyles[style]; ok {
@@ -102,16 +155,12 @@ func styleConfigFor(style string, isCode bool) (ansi.StyleConfig, error) {
 	// If we are rendering a pure code block, we need to modify the style to
 	// remove the indentation.
 	switch style {
-	case "auto":
-		if lipgloss.HasDarkBackground(os.Stdin, os.Stdout) {
-			style = styles.DarkStyle
-		} else {
-			style = styles.LightStyle
-		}
+	case AutoStyle:
+		style = styles.DarkStyle
 	case styles.TokyoNightStyle:
 		style = styles.DraculaStyle
 	case styles.DarkStyle, styles.LightStyle, styles.PinkStyle,
-		styles.NoTTYStyle, styles.DraculaStyle:
+		styles.NoTTYStyle, styles.DraculaStyle, styles.AsciiStyle:
 	default:
 		return styleConfigFromFile(style)
 	}

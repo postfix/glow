@@ -100,6 +100,7 @@ type commonModel struct {
 	width  int
 	height int
 	styles Styles
+	isDark bool
 
 	// imageProtocol is the graphics protocol resolved for the TUI. It is
 	// ImageProtocolNone until the terminal is known to support displaying
@@ -141,6 +142,7 @@ func newModel(cfg Config, content string) tea.Model {
 	common := commonModel{
 		cfg:    cfg,
 		styles: newStyles(true),
+		isDark: true,
 	}
 	if cfg.Images {
 		switch cfg.ImageProtocol {
@@ -195,7 +197,7 @@ func newModel(cfg Config, content string) tea.Model {
 			localPath: path,
 			Note:      stripAbsolutePath(path, cwd),
 			Modtime:   info.ModTime(),
-			Body:      string(utils.RemoveFrontmatter([]byte(body))),
+			Body:      body,
 		}
 	}
 
@@ -215,7 +217,11 @@ func (m model) Init() tea.Cmd {
 	case stateShowStash:
 		cmds = append(cmds, findLocalFiles(*m.common))
 	case stateShowDocument:
-		cmds = append(cmds, renderWithGlamour(m.pager, m.pager.currentDocument.Body))
+		body := m.pager.currentDocument.Body
+		if utils.IsMarkdownFile(m.pager.currentDocument.Note) {
+			body = string(utils.RemoveFrontmatter([]byte(body)))
+		}
+		cmds = append(cmds, renderWithGlamour(m.pager, body, m.common.isDark, m.pager.renderSeq))
 	}
 
 	return tea.Batch(cmds...)
@@ -233,11 +239,17 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.BackgroundColorMsg:
-		m.common.styles = newStyles(msg.IsDark())
+		isDark := msg.IsDark()
+		darkChanged := m.common.isDark != isDark
+		m.common.isDark = isDark
+		m.common.styles = newStyles(isDark)
 		m.stash.stylePaginators(m.common.styles)
+		if darkChanged && m.common.cfg.GlamourStyle == utils.AutoStyle && m.pager.hasDocument() {
+			cmds = append(cmds, m.pager.renderCurrentDocument())
+		}
 	case tea.KeyPressMsg:
 		switch msg.String() {
-		case "esc":
+		case keyEsc:
 			if m.state == stateShowDocument || m.stash.viewState == stashStateLoadingDocument {
 				batch := m.unloadDocument()
 				return m, tea.Batch(batch...)
@@ -268,7 +280,18 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 			return m, tea.Quit
 
-		case "left", "h", "delete":
+		case "left", "h":
+			if m.state == stateShowDocument {
+				if m.pager.xOffset == 0 {
+					cmds = append(cmds, m.unloadDocument()...)
+					return m, tea.Batch(cmds...)
+				}
+				var cmd tea.Cmd
+				m.pager, cmd = m.pager.update(msg)
+				return m, cmd
+			}
+
+		case "delete":
 			if m.state == stateShowDocument {
 				cmds = append(cmds, m.unloadDocument()...)
 				return m, tea.Batch(cmds...)
@@ -288,6 +311,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.common.height = msg.Height
 		m.stash.setSize(msg.Width, msg.Height)
 		m.pager.setSize(msg.Width, msg.Height)
+		if m.state == stateShowStash && m.stash.viewState == stashStateLoadingDocument && m.pager.hasDocument() {
+			cmds = append(cmds, m.pager.renderCurrentDocument())
+		}
 
 	case initLocalFileSearchMsg:
 		m.localFileFinder = msg.ch
@@ -297,8 +323,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case fetchedMarkdownMsg:
 		// We've loaded a markdown file's contents for rendering
 		m.pager.setDocument(*msg)
-		body := string(utils.RemoveFrontmatter([]byte(msg.Body)))
-		cmds = append(cmds, renderWithGlamour(m.pager, body))
+		cmds = append(cmds, m.pager.renderCurrentDocument())
 
 	case uv.KittyGraphicsEvent:
 		// The terminal answered our kitty graphics query from Init. Enable
@@ -308,13 +333,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.common.imageProtocol = ansi.ImageProtocolKittyPlaceholders
 			log.Debug("terminal supports the kitty graphics protocol")
 			if m.state == stateShowDocument {
-				body := string(utils.RemoveFrontmatter([]byte(m.pager.currentDocument.Body)))
-				cmds = append(cmds, renderWithGlamour(m.pager, body))
+				cmds = append(cmds, m.pager.renderCurrentDocument())
 			}
 		}
 
 	case contentRenderedMsg:
-		m.state = stateShowDocument
+		if msg.width == m.pager.viewport.Width() && msg.renderSeq == m.pager.renderSeq {
+			m.state = stateShowDocument
+		}
 
 	case localFileSearchFinished:
 		// Always pass these messages to the stash so we can keep it updated

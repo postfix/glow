@@ -309,7 +309,7 @@ func TestGlamourRenderRemoteImages(t *testing.T) {
 	}
 
 	// Disabled: the URL is followed by a note pointing at the setting.
-	out, _, err := glamourRender(newPager(false), md, false)
+	out, _, err := glamourRender(newPager(false), md, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -319,7 +319,7 @@ func TestGlamourRenderRemoteImages(t *testing.T) {
 
 	// Enabled: the first pass renders the text without claiming the images
 	// weren't loaded; the second pass loads them.
-	out, _, err = glamourRender(newPager(true), md, false)
+	out, _, err = glamourRender(newPager(true), md, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -424,7 +424,7 @@ func TestPagerRemoteImagesLoading(t *testing.T) {
 	}
 
 	// Results of an older pass, e.g. one superseded by a resize, are stale.
-	m, _ = m.update(remoteImagesLoadedMsg{content: "stale", token: m.remoteImagesPass - 1})
+	m, _ = m.update(remoteImagesLoadedMsg{content: "stale", token: m.renderSeq - 1})
 	if !m.remoteImagesLoading {
 		t.Error("expected the stale result to be ignored")
 	}
@@ -433,7 +433,7 @@ func TestPagerRemoteImagesLoading(t *testing.T) {
 	}
 
 	// The result of the current pass replaces the text-only content.
-	m, _ = m.update(remoteImagesLoadedMsg{content: "text with images", token: m.remoteImagesPass})
+	m, _ = m.update(remoteImagesLoadedMsg{content: "text with images", token: m.renderSeq})
 	if m.remoteImagesLoading {
 		t.Error("expected the remote images to be reported as loaded")
 	}
@@ -710,7 +710,7 @@ func TestPagerKittyBadges(t *testing.T) {
 	pager.setSize(80, 24)
 	pager.currentDocument = markdown{Note: "test.md", localPath: mdPath, Body: body}
 
-	content, graphics, err := glamourRender(pager, body, false)
+	content, graphics, err := glamourRender(pager, body, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -770,7 +770,7 @@ func TestPagerResizeKeepsImages(t *testing.T) {
 
 	render := func() contentRenderedMsg {
 		t.Helper()
-		msg, ok := renderWithGlamour(m, body)().(contentRenderedMsg)
+		msg, ok := renderWithGlamour(m, body, true, m.renderSeq)().(contentRenderedMsg)
 		if !ok || !strings.ContainsRune(msg.content, kittyPlaceholder) {
 			t.Fatalf("expected the image to be rendered, got %#v", msg)
 		}

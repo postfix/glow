@@ -14,10 +14,12 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/glamour/v2"
 	glamansi "charm.land/glamour/v2/ansi"
+	"charm.land/glow/v3/internal/mermaid"
 	"charm.land/glow/v3/utils"
-	"charm.land/lipgloss/v2"
 	"github.com/atotto/clipboard"
 	"github.com/charmbracelet/log"
+	xansi "github.com/charmbracelet/x/ansi"
+	"github.com/charmbracelet/x/ansi/kitty"
 	"github.com/fsnotify/fsnotify"
 	runewidth "github.com/mattn/go-runewidth"
 	"github.com/muesli/reflow/ansi"
@@ -26,8 +28,9 @@ import (
 )
 
 const (
-	statusBarHeight = 1
-	lineNumberWidth = 4
+	statusBarHeight      = 1
+	lineNumberWidth      = 4
+	horizontalScrollStep = 6
 )
 
 // RemoteImageNotLoadedNote is appended to the URL of a remote image when
@@ -101,7 +104,8 @@ type (
 		remoteImagesPending bool
 		// width is the viewport width the content was rendered for, so a
 		// render that a resize has made stale can be dropped.
-		width int
+		width     int
+		renderSeq int
 	}
 	// remoteImagesLoadedMsg is sent when the second rendering pass, which
 	// loads the document's remote images, finishes. token identifies the
@@ -142,10 +146,10 @@ type pagerModel struct {
 	// remoteImagesLoading reports whether the remote images of the current
 	// document are still being fetched, and remoteSpinner spins while they
 	// are; the text is displayed without them in the meantime.
-	// remoteImagesPass identifies the running fetching pass, so that its
-	// result can be told apart from those of older passes.
+	// renderSeq correlates both primary renders and follow-up remote-image passes
+	// so stale completions from earlier renders or unloaded documents are dropped.
 	remoteImagesLoading bool
-	remoteImagesPass    int
+	renderSeq           int
 	remoteSpinner       spinner.Model
 
 	// imageCache keeps the current document's images across renders, so
@@ -157,6 +161,12 @@ type pagerModel struct {
 	imageCache         *glamansi.ImageCache
 	remoteImagesLoaded bool
 	sentGraphics       map[string]bool
+	mermaidCache       *mermaid.Cache
+
+	xOffset              int
+	rawLines             []string
+	protectedLines       map[int]bool
+	maxNonProtectedWidth int
 
 	watcher *fsnotify.Watcher
 }
@@ -164,6 +174,7 @@ type pagerModel struct {
 func newPagerModel(common *commonModel) pagerModel {
 	// Init viewport
 	vp := viewport.New()
+	vp.SetHorizontalStep(0)
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Line
@@ -175,6 +186,7 @@ func newPagerModel(common *commonModel) pagerModel {
 		viewport:      vp,
 		remoteSpinner: sp,
 		imageCache:    glamansi.NewImageCache(),
+		mermaidCache:  mermaid.NewCache(),
 	}
 	m.initWatcher()
 	return m
@@ -190,10 +202,85 @@ func (m *pagerModel) setSize(w, h int) {
 		}
 		m.viewport.SetHeight(m.viewport.Height() - (statusBarHeight + pagerHelpHeight))
 	}
+	m.clampXOffset()
+}
+
+func (m pagerModel) hasDocument() bool {
+	return m.currentDocument.localPath != "" || m.currentDocument.Body != ""
+}
+
+func (m *pagerModel) startRender(md string) tea.Cmd {
+	m.renderSeq++
+	m.remoteImagesLoading = false
+	m.pendingContent = ""
+	isDark := m.common.isDark
+	return renderWithGlamour(*m, md, isDark, m.renderSeq)
+}
+
+func (m *pagerModel) renderCurrentDocument() tea.Cmd {
+	body := m.currentDocument.Body
+	if utils.IsMarkdownFile(m.currentDocument.Note) {
+		body = string(utils.RemoveFrontmatter([]byte(body)))
+	}
+	return m.startRender(body)
+}
+
+func (m pagerModel) hasLineNumbers() bool {
+	return !utils.IsMarkdownFile(m.currentDocument.Note) || m.common.cfg.ShowLineNumbers
+}
+
+func (m pagerModel) contentWidth() int {
+	gutter := 0
+	if m.hasLineNumbers() {
+		gutter = lineNumberWidth
+	}
+	return max(0, m.viewport.Width()-gutter)
+}
+
+func (m *pagerModel) clampXOffset() {
+	maxOffset := max(0, m.maxNonProtectedWidth-m.contentWidth())
+	m.xOffset = max(0, min(m.xOffset, maxOffset))
+}
+
+var textSizingEnabledFn = utils.TextSizingEnabled
+
+func isProtectedLine(line string, allowKitty, allowOSC66 bool) bool {
+	if allowKitty && strings.ContainsRune(line, kitty.Placeholder) {
+		return true
+	}
+	if allowOSC66 && strings.Contains(line, "\x1b]66;") {
+		return true
+	}
+	return false
 }
 
 func (m *pagerModel) setContent(s string) {
-	m.viewport.SetContent(s)
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	lines := strings.Split(s, "\n")
+	allowKitty := len(m.sentGraphics) > 0
+	allowOSC66 := textSizingEnabledFn()
+	if s == "" || (len(lines) == 1 && xansi.StringWidth(lines[0]) == 0 && !isProtectedLine(lines[0], allowKitty, allowOSC66)) {
+		m.rawLines = nil
+	} else {
+		m.rawLines = lines
+	}
+	m.viewport.SetContentLines(m.rawLines)
+
+	m.protectedLines = nil
+	m.maxNonProtectedWidth = 0
+	for i, line := range m.rawLines {
+		if isProtectedLine(line, allowKitty, allowOSC66) {
+			if m.protectedLines == nil {
+				m.protectedLines = make(map[int]bool)
+			}
+			m.protectedLines[i] = true
+			continue
+		}
+		if w := xansi.StringWidth(line); w > m.maxNonProtectedWidth {
+			m.maxNonProtectedWidth = w
+		}
+	}
+	m.clampXOffset()
 }
 
 // setDocument sets the document to display. A different document starts
@@ -203,6 +290,11 @@ func (m *pagerModel) setDocument(md markdown) {
 		m.imageCache = glamansi.NewImageCache()
 		m.remoteImagesLoaded = false
 		m.sentGraphics = nil
+		m.xOffset = 0
+		m.rawLines = nil
+		m.protectedLines = nil
+		m.maxNonProtectedWidth = 0
+		m.viewport.SetYOffset(0)
 	}
 	m.currentDocument = md
 }
@@ -222,6 +314,7 @@ func (m *pagerModel) showContent(content string, graphics []string) tea.Cmd {
 	m.sentGraphics = sent
 
 	if raw.Len() == 0 {
+		m.pendingContent = ""
 		m.setContent(content)
 		return nil
 	}
@@ -267,11 +360,18 @@ func (m *pagerModel) unload() {
 	if m.statusMessageTimer != nil {
 		m.statusMessageTimer.Stop()
 	}
+	m.unwatchFile()
+	m.currentDocument = markdown{}
+	m.pendingContent = ""
+	m.renderSeq++
 	m.state = pagerStateBrowse
 	m.remoteImagesLoading = false
+	m.xOffset = 0
+	m.rawLines = nil
+	m.protectedLines = nil
+	m.maxNonProtectedWidth = 0
 	m.viewport.SetContent("")
 	m.viewport.SetYOffset(0)
-	m.unwatchFile()
 }
 
 func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
@@ -298,6 +398,16 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 
 		case "u":
 			m.viewport.HalfPageUp()
+
+		case "right", "l":
+			m.xOffset += horizontalScrollStep
+			m.clampXOffset()
+			return m, nil
+
+		case "left", "h":
+			m.xOffset = max(0, m.xOffset-horizontalScrollStep)
+			m.clampXOffset()
+			return m, nil
 
 		case "e":
 			lineno := int(math.RoundToEven(float64(m.viewport.TotalLineCount()) * m.viewport.ScrollPercent()))
@@ -329,8 +439,8 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 	case contentRenderedMsg:
 		log.Info("content rendered", "state", m.state)
 
-		if msg.width != m.viewport.Width() {
-			// Rendered before a resize; the render for the new size follows.
+		if msg.width != m.viewport.Width() || msg.renderSeq != m.renderSeq {
+			// Rendered before a resize or superseded; a newer render follows.
 			return m, nil
 		}
 
@@ -339,9 +449,8 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 			// in the meantime is the text without them. Start the second
 			// rendering pass that loads and renders them.
 			m.remoteImagesLoading = true
-			m.remoteImagesPass++
 			cmds = append(cmds, m.remoteSpinner.Tick,
-				loadRemoteImagesCmd(m, msg.body, m.remoteImagesPass))
+				loadRemoteImagesCmd(m, msg.body, m.renderSeq, m.common.isDark))
 		}
 
 		if cmd := m.showContent(msg.content, msg.graphics); cmd != nil {
@@ -352,7 +461,7 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 	// The remote images of the current document have been fetched and
 	// rendered; swap in the content that displays them.
 	case remoteImagesLoadedMsg:
-		if !m.remoteImagesLoading || msg.token != m.remoteImagesPass {
+		if !m.remoteImagesLoading || msg.token != m.renderSeq {
 			// A newer rendering pass took over, or the user left the
 			// document while its images were loading; keep what's on screen.
 			return m, nil
@@ -404,8 +513,8 @@ func (m pagerModel) update(msg tea.Msg) (pagerModel, tea.Cmd) {
 	// after a resize
 	case tea.WindowSizeMsg:
 		// Remote images being fetched for the old size are stale now.
-		m.remoteImagesPass++
-		return m, renderWithGlamour(m, m.currentDocument.Body)
+		cmd := m.renderCurrentDocument()
+		return m, cmd
 
 	case statusMessageTimeoutMsg:
 		m.state = pagerStateBrowse
@@ -425,7 +534,7 @@ func (m pagerModel) View() string {
 	// size message. The status bar would then end up at the top of the screen,
 	// and the lines it doesn't cover would keep the previous frame on screen.
 	// Fill the gap so the bar always stays at the bottom.
-	content := m.viewport.View()
+	content := m.renderVisibleContent()
 	if missing := m.common.height - statusBarHeight - (strings.Count(content, "\n") + 1); m.common.height > 0 && missing > 0 {
 		content += strings.Repeat("\n", missing)
 	}
@@ -439,6 +548,37 @@ func (m pagerModel) View() string {
 	}
 
 	return b.String()
+}
+
+func (m pagerModel) renderVisibleContent() string {
+	vpWidth := m.viewport.Width()
+	vpHeight := m.viewport.Height()
+	if vpWidth <= 0 || vpHeight <= 0 {
+		return ""
+	}
+	start := max(0, min(m.viewport.YOffset(), len(m.rawLines)))
+	end := min(start+vpHeight, len(m.rawLines))
+	cw := m.contentWidth()
+	showGutter := m.hasLineNumbers()
+	var viewBuf strings.Builder
+	for row := range vpHeight {
+		if row > 0 {
+			viewBuf.WriteByte('\n')
+		}
+		idx := start + row
+		if idx >= end {
+			continue
+		}
+		if showGutter {
+			viewBuf.WriteString(m.common.styles.lineNumberStyle(fmt.Sprintf("%*d", lineNumberWidth, idx+1)))
+		}
+		if m.protectedLines[idx] {
+			viewBuf.WriteString(m.rawLines[idx])
+		} else {
+			viewBuf.WriteString(xansi.Cut(m.rawLines[idx], m.xOffset, m.xOffset+cw))
+		}
+	}
+	return viewBuf.String()
 }
 
 func (m pagerModel) statusBarView(b *strings.Builder) {
@@ -541,11 +681,8 @@ func (m pagerModel) helpView() (s string) {
 	s += "b/pgup   page up             " + col1[2] + "\n"
 	s += "f/pgdn   page down           " + col1[3] + "\n"
 	s += "u        ½ page up           " + col1[4] + "\n"
-	s += "d        ½ page down         "
-
-	if len(col1) > 5 {
-		s += col1[5]
-	}
+	s += "d        ½ page down         " + col1[5] + "\n"
+	s += "h/l ←/→  pan left/right      " + col1[6]
 
 	s = indent(s, 2)
 
@@ -572,19 +709,19 @@ func (m pagerModel) helpView() (s string) {
 // and the document would otherwise stay off the screen until it's done. The
 // pager then starts a second pass that loads and renders the images, see the
 // contentRenderedMsg handling in update.
-func renderWithGlamour(m pagerModel, md string) tea.Cmd {
+func renderWithGlamour(m pagerModel, md string, isDark bool, renderSeq int) tea.Cmd {
 	pending := remoteImagesEnabled(m) && !m.remoteImagesLoaded && hasRemoteImages(md)
 
 	// Images that don't need fetching are loaded in the first pass.
-	return renderContent(m, md, m.common.cfg.LoadRemoteImages && !pending, pending)
+	return renderContent(m, md, m.common.cfg.LoadRemoteImages && !pending, pending, isDark, renderSeq)
 }
 
 // renderContent renders a document with glamour and reports the result to
 // the pager. remote loads images referenced by http(s) URLs; pending marks a
 // render that leaves the remote images to a follow-up pass.
-func renderContent(m pagerModel, md string, remote, pending bool) tea.Cmd {
+func renderContent(m pagerModel, md string, remote, pending, isDark bool, renderSeq int) tea.Cmd {
 	return func() tea.Msg {
-		s, graphics, err := glamourRender(m, md, remote)
+		s, graphics, err := glamourRender(m, md, remote, isDark)
 		if err != nil {
 			log.Error("error rendering with Glamour", "error", err)
 			return errMsg{err}
@@ -595,6 +732,7 @@ func renderContent(m pagerModel, md string, remote, pending bool) tea.Cmd {
 			body:                md,
 			remoteImagesPending: pending,
 			width:               m.viewport.Width(),
+			renderSeq:           renderSeq,
 		}
 	}
 }
@@ -609,9 +747,9 @@ func remoteImagesEnabled(m pagerModel) bool {
 // loadRemoteImagesCmd renders a document a second time, fetching and
 // rendering its remote images. token identifies the pass, so a result that a
 // newer pass has superseded can be discarded.
-func loadRemoteImagesCmd(m pagerModel, md string, token int) tea.Cmd {
+func loadRemoteImagesCmd(m pagerModel, md string, token int, isDark bool) tea.Cmd {
 	return func() tea.Msg {
-		s, graphics, err := glamourRender(m, md, true)
+		s, graphics, err := glamourRender(m, md, true, isDark)
 		if err != nil {
 			log.Error("error loading remote images", "error", err)
 			return errMsg{err}
@@ -628,9 +766,8 @@ func glamourImages(m pagerModel) bool {
 }
 
 // This is where the magic happens.
-func glamourRender(m pagerModel, markdown string, loadRemoteImages bool) (string, []string, error) {
+func glamourRender(m pagerModel, markdown string, loadRemoteImages, isDark bool) (string, []string, error) {
 	images := glamourImages(m)
-	trunc := lipgloss.NewStyle().MaxWidth(m.viewport.Width() - lineNumberWidth).Render
 
 	if !m.common.cfg.GlamourEnabled {
 		return markdown, nil, nil
@@ -642,8 +779,10 @@ func glamourRender(m pagerModel, markdown string, loadRemoteImages bool) (string
 		width = 0
 	}
 
+	effectiveStyle, styleIsDark := utils.ResolveStyle(m.common.cfg.GlamourStyle, isDark)
+
 	options := []glamour.TermRendererOption{
-		utils.GlamourStyle(m.common.cfg.GlamourStyle, isCode),
+		utils.GlamourStyle(effectiveStyle, isCode),
 		glamour.WithWordWrap(width),
 	}
 
@@ -657,13 +796,6 @@ func glamourRender(m pagerModel, markdown string, loadRemoteImages bool) (string
 			// natural dimensions, which can be far larger than the
 			// viewport.
 			width = m.viewport.Width()
-			options[1] = glamour.WithWordWrap(width)
-		}
-		if m.common.cfg.ShowLineNumbers {
-			// Leave room for the line number gutter so the rendered
-			// content, including image placeholder grids, doesn't get
-			// truncated.
-			width = max(0, width-lineNumberWidth)
 			options[1] = glamour.WithWordWrap(width)
 		}
 		options = append(options,
@@ -683,6 +815,13 @@ func glamourRender(m pagerModel, markdown string, loadRemoteImages bool) (string
 		}
 	}
 
+	if !isCode && m.common.cfg.ShowLineNumbers && width > 0 {
+		// Leave room for the line number gutter so wrapped prose and
+		// image placeholder grids fit alongside sticky line numbers.
+		width = max(0, width-lineNumberWidth)
+		options[1] = glamour.WithWordWrap(width)
+	}
+
 	if m.common.cfg.PreserveNewLines {
 		options = append(options, glamour.WithPreservedNewLines())
 	}
@@ -691,23 +830,43 @@ func glamourRender(m pagerModel, markdown string, loadRemoteImages bool) (string
 		// same way the CLI does.
 		options = append(options, glamour.WithBaseURL(utils.FileBaseURL(m.currentDocument.localPath)))
 	}
-	r, err := glamour.NewTermRenderer(options...)
-	if err != nil {
-		return "", nil, fmt.Errorf("error creating glamour renderer: %w", err)
-	}
 
 	if isCode {
 		markdown = utils.WrapCodeBlock(markdown, filepath.Ext(m.currentDocument.Note))
 	}
 
-	out, err := r.Render(markdown)
-	if err != nil {
-		return "", nil, fmt.Errorf("error rendering markdown: %w", err)
+	var graphics []string
+	renderFn := func(md string) (string, error) {
+		r, err := glamour.NewTermRenderer(options...)
+		if err != nil {
+			return "", fmt.Errorf("error creating glamour renderer: %w", err)
+		}
+		rendered, err := r.Render(md)
+		if err != nil {
+			return "", fmt.Errorf("error rendering markdown: %w", err)
+		}
+		graphics = r.GraphicsCommands()
+		return rendered, nil
 	}
 
-	// The graphics commands are out-of-band sequences the caller must write
-	// to the terminal before displaying the rendered content.
-	graphics := r.GraphicsCommands()
+	var out string
+	var err error
+	if m.common.cfg.Mermaid && !isCode {
+		out, err = mermaid.Render(
+			markdown,
+			mermaid.Options{
+				Theme:     mermaid.ThemeFromPolarity(effectiveStyle, styleIsDark),
+				WrapWidth: width,
+			},
+			m.mermaidCache,
+			renderFn,
+		)
+	} else {
+		out, err = renderFn(markdown)
+	}
+	if err != nil {
+		return "", nil, err
+	}
 
 	if isCode {
 		out = strings.TrimSpace(out)
@@ -715,25 +874,7 @@ func glamourRender(m pagerModel, markdown string, loadRemoteImages bool) (string
 		out = utils.ApplyTextSizing(out)
 	}
 
-	// trim lines
-	lines := strings.Split(out, "\n")
-
-	var content strings.Builder
-	for i, s := range lines {
-		if isCode || m.common.cfg.ShowLineNumbers {
-			content.WriteString(m.common.styles.lineNumberStyle(fmt.Sprintf("%"+fmt.Sprint(lineNumberWidth)+"d", i+1)))
-			content.WriteString(trunc(s))
-		} else {
-			content.WriteString(s)
-		}
-
-		// don't add an artificial newline after the last split
-		if i+1 < len(lines) {
-			content.WriteRune('\n')
-		}
-	}
-
-	return content.String(), graphics, nil
+	return out, graphics, nil
 }
 
 func (m *pagerModel) initWatcher() {

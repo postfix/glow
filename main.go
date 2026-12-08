@@ -19,8 +19,10 @@ import (
 	"charm.land/glamour/v2"
 	"charm.land/glamour/v2/ansi"
 	"charm.land/glamour/v2/styles"
+	"charm.land/glow/v3/internal/mermaid"
 	"charm.land/glow/v3/ui"
 	"charm.land/glow/v3/utils"
+	"charm.land/lipgloss/v2"
 	"github.com/caarlos0/env/v11"
 	"github.com/charmbracelet/log"
 	gap "github.com/muesli/go-app-paths"
@@ -48,6 +50,23 @@ var (
 	images           bool
 	imageMaxRows     int
 	loadRemoteImages bool
+	mermaidEnabled   bool
+
+	// runTUIFunc is overridden in tests to observe TUI short-circuiting.
+	runTUIFunc = runTUI
+
+	// hasDarkBackgroundCLI lazily probes terminal background polarity once when
+	// --style=auto is used in CLI mode on an interactive TTY.
+	hasDarkBackgroundCLI = sync.OnceValue(func() bool {
+		if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stdout.Fd())) {
+			return true
+		}
+		t := os.Getenv("TERM")
+		if t == "" || t == "dumb" {
+			return true
+		}
+		return lipgloss.HasDarkBackground(os.Stdin, os.Stdout)
+	})
 
 	// imageProtocol is the graphics protocol detected for the terminal. It
 	// is resolved at most once via imageProtocolForCLI.
@@ -162,7 +181,7 @@ func sourceFromArg(arg string) (*source, error) {
 // validateStyle checks if the style is a default style, if not, checks that
 // the custom style exists.
 func validateStyle(style string) error {
-	if style != "auto" && styles.DefaultStyles[style] == nil {
+	if style != utils.AutoStyle && styles.DefaultStyles[style] == nil {
 		style = utils.ExpandPath(style)
 		if _, err := os.Stat(style); errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("specified style does not exist: %s", style)
@@ -185,6 +204,7 @@ func validateOptions(cmd *cobra.Command) error {
 	images = viper.GetBool("images")
 	imageMaxRows = viper.GetInt("imageMaxRows")
 	loadRemoteImages = viper.GetBool("loadRemoteImages")
+	mermaidEnabled = viper.GetBool("mermaid")
 
 	if pager && tui {
 		return errors.New("cannot use both pager and tui")
@@ -233,7 +253,7 @@ func stdinIsPipe() (bool, error) {
 	return false, nil
 }
 
-func execute(cmd *cobra.Command, args []string) error {
+func execute(_ *cobra.Command, args []string) error {
 	// if stdin is a pipe then use stdin for input. note that you can also
 	// explicitly use a - to read from stdin.
 	if yes, err := stdinIsPipe(); err != nil {
@@ -241,7 +261,7 @@ func execute(cmd *cobra.Command, args []string) error {
 	} else if yes {
 		src := &source{reader: os.Stdin}
 		defer src.reader.Close() //nolint:errcheck
-		return executeCLI(cmd, src, os.Stdout)
+		return executeCLI(src, os.Stdout)
 	}
 
 	switch len(args) {
@@ -265,7 +285,7 @@ func execute(cmd *cobra.Command, args []string) error {
 	// CLI
 	default:
 		for _, arg := range args {
-			if err := executeArg(cmd, arg, os.Stdout); err != nil {
+			if err := executeArg(arg, os.Stdout); err != nil {
 				return err
 			}
 		}
@@ -274,23 +294,40 @@ func execute(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-func executeArg(cmd *cobra.Command, arg string, w io.Writer) error {
+func executeArg(arg string, w io.Writer) error {
 	// create an io.Reader from the markdown source in cli-args
 	src, err := sourceFromArg(arg)
 	if err != nil {
 		return err
 	}
 	defer src.reader.Close() //nolint:errcheck
-	return executeCLI(cmd, src, w)
+	return executeCLI(src, w)
 }
 
-func executeCLI(cmd *cobra.Command, src *source, w io.Writer) error {
+func executeCLI(src *source, w io.Writer) error {
 	b, err := io.ReadAll(src.reader)
 	if err != nil {
 		return fmt.Errorf("unable to read from reader: %w", err)
 	}
 
-	b = utils.RemoveFrontmatter(b)
+	isCode := !utils.IsMarkdownFile(src.URL)
+
+	if tui {
+		tuiContent := string(b)
+		path := ""
+		if isURL(src.URL) {
+			if isCode {
+				tuiContent = utils.WrapCodeBlock(tuiContent, filepath.Ext(src.URL))
+			}
+		} else {
+			path = src.URL
+		}
+		return runTUIFunc(path, tuiContent)
+	}
+
+	if !isCode {
+		b = utils.RemoveFrontmatter(b)
+	}
 
 	// render
 	var baseURL string
@@ -307,19 +344,22 @@ func executeCLI(cmd *cobra.Command, src *source, w io.Writer) error {
 		baseURL = utils.FileBaseURL(src.URL)
 	}
 
-	isCode := !utils.IsMarkdownFile(src.URL)
-
 	// Only the direct output mode can display graphics protocol sequences:
 	// external pagers redraw text themselves and the TUI detects graphics
 	// support on its own.
-	useImages := images && !isCode &&
-		!pager && !cmd.Flags().Changed("pager") &&
-		!tui && !cmd.Flags().Changed("tui")
+	useImages := images && !isCode && !pager && !tui
+
+	terminalIsDark := true
+	if style == utils.AutoStyle {
+		terminalIsDark = hasDarkBackgroundCLI()
+	}
+	effectiveStyle, styleIsDark := utils.ResolveStyle(style, terminalIsDark)
+	wrapWidth := int(width)
 
 	// initialize glamour
 	options := []glamour.TermRendererOption{
-		utils.GlamourStyle(style, isCode),
-		glamour.WithWordWrap(int(width)), //nolint:gosec
+		utils.GlamourStyle(effectiveStyle, isCode),
+		glamour.WithWordWrap(wrapWidth),
 		glamour.WithBaseURL(baseURL),
 		glamour.WithPreservedNewLines(),
 	}
@@ -339,10 +379,6 @@ func executeCLI(cmd *cobra.Command, src *source, w io.Writer) error {
 			}
 		}
 	}
-	r, err := glamour.NewTermRenderer(options...)
-	if err != nil {
-		return fmt.Errorf("unable to create renderer: %w", err)
-	}
 
 	content := string(b)
 	ext := filepath.Ext(src.URL)
@@ -350,16 +386,40 @@ func executeCLI(cmd *cobra.Command, src *source, w io.Writer) error {
 		content = utils.WrapCodeBlock(string(b), ext)
 	}
 
-	out, err := r.Render(content)
+	renderFn := func(md string) (string, error) {
+		r, err := glamour.NewTermRenderer(options...)
+		if err != nil {
+			return "", fmt.Errorf("unable to create renderer: %w", err)
+		}
+		rendered, err := r.Render(md)
+		if err != nil {
+			return "", fmt.Errorf("unable to render markdown: %w", err)
+		}
+		return rendered, nil
+	}
+
+	var out string
+	if mermaidEnabled && !isCode {
+		out, err = mermaid.Render(
+			content,
+			mermaid.Options{
+				Theme:     mermaid.ThemeFromPolarity(effectiveStyle, styleIsDark),
+				WrapWidth: wrapWidth,
+			},
+			nil,
+			renderFn,
+		)
+	} else {
+		out, err = renderFn(content)
+	}
 	if err != nil {
-		return fmt.Errorf("unable to render markdown: %w", err)
+		return err
 	}
 
 	out = utils.ApplyTextSizing(out)
 
 	// display
-	switch {
-	case pager || cmd.Flags().Changed("pager"):
+	if pager {
 		pagerCmd := os.Getenv("PAGER")
 		if pagerCmd == "" {
 			pagerCmd = "less -r"
@@ -376,18 +436,11 @@ func executeCLI(cmd *cobra.Command, src *source, w io.Writer) error {
 			return fmt.Errorf("unable to run command: %w", err)
 		}
 		return nil
-	case tui || cmd.Flags().Changed("tui"):
-		path := ""
-		if !isURL(src.URL) {
-			path = src.URL
-		}
-		return runTUI(path, content)
-	default:
-		if _, err = fmt.Fprint(w, out); err != nil {
-			return fmt.Errorf("unable to write to writer: %w", err)
-		}
-		return nil
 	}
+	if _, err = fmt.Fprint(w, out); err != nil {
+		return fmt.Errorf("unable to write to writer: %w", err)
+	}
+	return nil
 }
 
 func runTUI(path string, content string) error {
@@ -415,6 +468,7 @@ func runTUI(path string, content string) error {
 	cfg.ImageMaxRows = viper.GetInt("imageMaxRows")
 	// The env var is read by env.ParseAs, the config file by Viper.
 	cfg.LoadRemoteImages = cfg.LoadRemoteImages || viper.GetBool("loadRemoteImages")
+	cfg.Mermaid = viper.GetBool("mermaid")
 
 	// Run Bubble Tea program
 	prog, cleanup := ui.NewProgram(cfg, content)
@@ -468,13 +522,14 @@ func init() {
 	rootCmd.PersistentFlags().StringVar(&configFile, "config", "", fmt.Sprintf("config file (default %s)", viper.GetViper().ConfigFileUsed()))
 	rootCmd.Flags().BoolVarP(&pager, "pager", "p", false, "display with pager")
 	rootCmd.Flags().BoolVarP(&tui, "tui", "t", false, "display with tui")
-	rootCmd.Flags().StringVarP(&style, "style", "s", "auto", "style name or JSON path")
+	rootCmd.Flags().StringVarP(&style, "style", "s", utils.AutoStyle, "style name or JSON path")
 	rootCmd.Flags().UintVarP(&width, "width", "w", 0, "word-wrap at width (set to 0 to disable)")
 	rootCmd.Flags().BoolVarP(&showAllFiles, "all", "a", false, "show system files and directories (TUI-mode only)")
 	rootCmd.Flags().BoolVarP(&showLineNumbers, "line-numbers", "l", false, "show line numbers (TUI-mode only)")
 	rootCmd.Flags().BoolVarP(&preserveNewLines, "preserve-new-lines", "n", false, "preserve newlines in the output")
 	rootCmd.Flags().BoolVarP(&images, "images", "", true, "render images when the terminal supports it (kitty or sixel graphics; GLOW_IMAGE_PROTOCOL to override)")
 	rootCmd.Flags().IntVar(&imageMaxRows, "image-max-rows", 20, "maximum number of terminal rows an image may occupy (0 for no limit)")
+	rootCmd.Flags().BoolVar(&mermaidEnabled, "mermaid", true, "render mermaid diagrams as Unicode/ASCII text")
 	rootCmd.Flags().BoolVarP(&mouse, "mouse", "m", false, "enable mouse wheel (TUI-mode only)")
 	_ = rootCmd.Flags().MarkHidden("mouse")
 
@@ -490,13 +545,15 @@ func init() {
 	_ = viper.BindPFlag("all", rootCmd.Flags().Lookup("all"))
 	_ = viper.BindPFlag("images", rootCmd.Flags().Lookup("images"))
 	_ = viper.BindPFlag("imageMaxRows", rootCmd.Flags().Lookup("image-max-rows"))
+	_ = viper.BindPFlag("mermaid", rootCmd.Flags().Lookup("mermaid"))
 
-	viper.SetDefault("style", "auto")
+	viper.SetDefault("style", utils.AutoStyle)
 	viper.SetDefault("width", 0)
 	viper.SetDefault("all", true)
 	viper.SetDefault("images", true)
 	viper.SetDefault("imageMaxRows", 20)
 	viper.SetDefault("loadRemoteImages", false)
+	viper.SetDefault("mermaid", true)
 
 	rootCmd.AddCommand(configCmd, manCmd)
 }

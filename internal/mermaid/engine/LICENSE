@@ -1,0 +1,34 @@
+MIT License
+
+Copyright (c) 2023 Alexander Grooff
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+Provenance and Modification Notice:
+This directory (`internal/mermaid/engine/`) contains a narrowed, hardened internal
+copy derived from `github.com/AlexanderGrooff/mermaid-ascii` tag `1.6.2`
+(commit `e7a2d2f81cdb71e7db47db63f8317dd2aba86284`, `pkg/diagram`, `pkg/graph`,
+`pkg/sequence`, and `pkg/render`).
+
+Modifications for Glow:
+- Removed `cmd/`, `pkg/er/`, `github.com/sirupsen/logrus`, `github.com/gookit/color`,
+  and `github.com/elliotchance/orderedmap/v2` (replaced with stdlib).
+- Added bounded canvas-cell and A* pathfinding step quotas (`diagram.ErrQuotaExceeded`),
+  iterative grid slot probing, shared graph-layer rendering, and sequence width/output caps.

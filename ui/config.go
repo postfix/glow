@@ -31,6 +31,10 @@ type Config struct {
 	// Working directory or file path
 	Path string
 
+	// Mermaid controls whether fenced mermaid code blocks are rendered as
+	// Unicode/ASCII diagrams in the pager.
+	Mermaid bool `env:"GLOW_MERMAID" envDefault:"true"`
+
 	// For debugging the UI
 	GlamourEnabled bool `env:"GLOW_ENABLE_GLAMOUR" envDefault:"true"`
 }

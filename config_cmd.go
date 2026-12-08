@@ -27,6 +27,8 @@ all: false
 # as fetching them shares your IP address with the image's host. While
 # disabled, remote images render as their URL with a note.
 loadRemoteImages: false
+# render mermaid diagrams as Unicode/ASCII text
+mermaid: true
 `
 
 var configCmd = &cobra.Command{
